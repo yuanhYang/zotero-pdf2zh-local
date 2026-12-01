@@ -1063,21 +1063,197 @@ class PDFTranslator:
             print(f"🐲 pdf2zh 翻译成功, 生成文件: {f}, 大小为: {size/1024.0/1024.0:.2f} MB")
         return output_files
 
+    def _resolve_clitranslator_command(self, input_path):
+        """Build the --clitranslator-command for a paper, or None if unavailable.
+
+        A translation work directory is matched to the input PDF by comparing
+        distinctive words in the paper's filename against work directory names
+        ("Kairos" -> paper-kairos). Generic words such as "paper", "learning" or a
+        year are ignored, because they appear in almost every name.
+
+        MT_WORK is honoured only when it also matches this paper, so a stale value
+        from an earlier or crashed run cannot redirect a different paper to the
+        wrong translation table.
+
+        Returns None when nothing matches, so the caller can fall back to the normal
+        service path instead of silently translating with the wrong table.
+        """
+        import glob as _glob
+
+        # Locate the skill without requiring the user to export anything. The
+        # environment variable wins when set; otherwise fall back to the known
+        # project location so a fresh clone works with no configuration.
+        candidate_skills = []
+        env_skill = os.environ.get('MT_SKILL_DIR', '').strip()
+        if env_skill:
+            candidate_skills.append(env_skill)
+
+        server_root = os.path.dirname(os.path.abspath(__file__))
+        project_root = os.path.dirname(server_root)
+        for rel in (
+            os.path.join(project_root, '.dsh', 'skills', 'pdf-paper-translate'),
+            os.path.join(server_root, '.dsh', 'skills', 'pdf-paper-translate'),
+            os.path.expanduser(r'~\.codex\skills\pdf-paper-translate'),
+        ):
+            candidate_skills.append(rel)
+
+        lookup = ''
+        for skill_dir in candidate_skills:
+            cand = os.path.join(skill_dir, 'scripts', 'lookup.py')
+            if os.path.isfile(cand):
+                lookup = cand
+                break
+
+        if not lookup:
+            print("⚠️ [clitranslator] 未找到 lookup.py；请设置 MT_SKILL_DIR 指向 "
+                  "pdf-paper-translate 技能目录")
+            return None
+
+        stem = os.path.splitext(os.path.basename(input_path))[0]
+
+        # Words that carry no identity: they appear in almost every work dir name
+        # and in almost every paper filename, so matching on them would attach a
+        # translation to the wrong paper.
+        GENERIC = {
+            'paper', 'papers', 'towards', 'using', 'based', 'with', 'from', 'that',
+            'this', 'their', 'time', 'series', 'learning', 'model', 'models',
+            'neural', 'deep', '2023', '2024', '2025', '2026', 'case', 'study',
+            'review', 'survey', 'analysis', 'approach', 'method', 'methods',
+        }
+
+        def tokens(s):
+            """Distinctive lowercase words from a name, ignoring punctuation."""
+            return {w for w in re.split(r'[^0-9a-z]+', s.lower())
+                    if len(w) >= 4 and w not in GENERIC}
+
+        def matches(stem: str, dirname: str) -> bool:
+            """Whether a work dir belongs to this paper.
+
+            Directory names are often abbreviations ("paper-nst" for
+            "Non-stationary Transformers"), so shared words alone are not enough.
+            Accept a match when:
+              1. a distinctive word is shared, or
+              2. the dir's distinguishing part is an abbreviation of the paper's
+                 initials (nst <- Non-stationary Transformers).
+            """
+            shared = tokens(stem) & tokens(dirname)
+            if shared:
+                return True
+
+            words = [w for w in re.split(r'[^0-9a-z]+', stem.lower())
+                     if w and not w.isdigit()]
+            initials = ''.join(w[0] for w in words)
+            # The dir's trailing token after any "paper-" style prefix.
+            parts = [p for p in re.split(r'[^0-9a-z]+', dirname.lower()) if p]
+            for p in parts:
+                if len(p) < 3 or p in GENERIC:
+                    continue
+                # "nst" is the initials of "Non-stationary Transformers".
+                if initials.startswith(p):
+                    return True
+            return False
+
+        stem_tokens = tokens(stem)
+
+        candidates = []
+        env_work = os.environ.get('MT_WORK', '').strip()
+        if env_work:
+            # Only honour an explicit MT_WORK when it actually belongs to this
+            # paper; a leftover value from a previous run must not leak into another
+            # paper's translation. The caller clears it after each run, but a stale
+            # value from a crashed run can still be present.
+            if os.path.isfile(os.path.join(env_work, 'translations.jsonl')):
+                if matches(stem, os.path.basename(os.path.abspath(env_work))):
+                    candidates.append(env_work)
+
+        base = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'manual-translate')
+        if os.path.isdir(base):
+            scored = []
+            for d in _glob.glob(os.path.join(base, '*')):
+                if not os.path.isdir(d):
+                    continue
+                if not os.path.isfile(os.path.join(d, 'translations.jsonl')):
+                    continue
+                dir_tokens = tokens(os.path.basename(d))
+                # A work dir counts as this paper's only when a distinctive word
+                # appears on both sides ("Kairos" <-> paper-kairos). Guessing by
+                # "whichever dir is left" would silently translate with the wrong
+                # table, which is far worse than reporting that none matches.
+                if matches(stem, os.path.basename(d)):
+                    overlap = stem_tokens & dir_tokens or {os.path.basename(d)}
+                    scored.append((len(overlap), d, sorted(overlap)))
+
+            scored.sort(key=lambda t: -t[0])
+            for score, d, shared in scored:
+                print(f"[clitranslator] 候选 {os.path.basename(d)} 命中 {shared}")
+                candidates.append(d)
+
+        for work in candidates:
+            table = os.path.join(work, 'translations.jsonl')
+            if os.path.isfile(table):
+                py = sys.executable
+                # execute.py copies os.environ into the child, so exporting the work
+                # dir here is enough for lookup.py to find the right table.
+                os.environ['MT_WORK'] = os.path.abspath(work)
+                # pdf2zh_next parses --clitranslator-command with shlex, which eats
+                # backslashes: "F:\zotero\x.py" arrives as "F:zoterox.py". Pass
+                # forward slashes — Windows accepts them and shlex leaves them alone.
+                py_arg = py.replace('\\', '/')
+                lookup_arg = lookup.replace('\\', '/')
+                print(f"✅ [clitranslator] 使用译文表: {table}")
+                return f'"{py_arg}" "{lookup_arg}"'
+
+        print(f"⚠️ [clitranslator] 未找到与「{stem}」匹配的译文表。"
+              f"请先在对话中翻译该论文，或把工作目录命名成包含论文名的形式")
+        return None
+
     def translate_pdf_next(self, input_path, config, task_id=None):
-        if config.service in pdf2zh_next_service_aliases:
+        # httpx parses no_proxy entries literally; a bracketed IPv6 literal such as
+        # "[::1]" makes it raise InvalidURL("Invalid port: ':1]'"). BabelDoc warms up
+        # its assets through httpx, so one malformed entry aborts the whole run
+        # before translation starts. Strip the brackets; the meaning is unchanged.
+        for _k in ("no_proxy", "NO_PROXY"):
+            _v = os.environ.get(_k)
+            if _v:
+                os.environ[_k] = ",".join(
+                    p.replace("[", "").replace("]", "").strip()
+                    for p in _v.split(",") if p.strip()
+                )
+
+        # clitranslator: hand translation to the external lookup script instead of
+        # an API. The PDF path is used to pick the matching work directory, so a
+        # paper translated in conversation is re-published as a Zotero attachment
+        # without any API call.
+        cli_lookup = None
+        if str(config.service).strip().lower() == 'clitranslator':
+            cli_lookup = self._resolve_clitranslator_command(input_path)
+
+        if cli_lookup is None and config.service in pdf2zh_next_service_aliases:
             config.service = pdf2zh_next_service_aliases[config.service]
         config.update_config_file(config_path[pdf2zh_next])
 
-        cmd = [
-            pdf2zh_next,
-            input_path,
-            '--' + config.service,
-            '--qps', str(config.qps),
-            '--output', str(output_folder),
-            '--lang-in', str(config.sourceLang),
-            '--lang-out', str(config.targetLang),
-            '--config-file', str(config_path[pdf2zh_next]), # 使用默认的config path路径
-        ]
+        if cli_lookup is not None:
+            cmd = [
+                pdf2zh_next,
+                input_path,
+                '--clitranslator',
+                '--ignore-cache',
+                '--clitranslator-command', cli_lookup,
+                '--output', str(output_folder),
+                '--lang-in', str(config.sourceLang),
+                '--lang-out', str(config.targetLang),
+            ]
+        else:
+            cmd = [
+                pdf2zh_next,
+                input_path,
+                '--' + config.service,
+                '--qps', str(config.qps),
+                '--output', str(output_folder),
+                '--lang-in', str(config.sourceLang),
+                '--lang-out', str(config.targetLang),
+                '--config-file', str(config_path[pdf2zh_next]), # 使用默认的config path路径
+            ]
         # TODO: 增加术语表的地址
         if config.no_watermark:
             cmd.extend(['--watermark-output-mode', 'no_watermark'])
@@ -1276,30 +1452,18 @@ if __name__ == '__main__':
     parser.add_argument('--winexe_attach_console', type=str2bool, default=True, help='Winexe模式是否尝试附着父控制台显示实时日志 (默认True)')
     parser.add_argument('--skip_install', type=str2bool, default=False, help='跳过虚拟环境中的安装')
     args = parser.parse_args()
-    # 2. 打印提示信息
-    print("\n===== 💡提示💡 =====")
-    print("如果您遇到问题......")
-    print("1️⃣ 请阅读本项目的【github主页】, 这里有最准确的信息")
-    print("    · 🤖 github: https://github.com/guaguastandup/zotero-pdf2zh")
-    print("    · 🤖 如果国内无法访问github, 请移步: gitee: https://gitee.com/guaguastandup/zotero-pdf2zh\n")
-
-    print("2️⃣ 加入zotero-pdf2zh插件QQ群: 请在 GitHub / Gitee 仓库主页查看最新群号和入群口令")
-    print("    · 【提问前】您需要先确保已经阅读过本项目主页的教程以及常见问题汇总")
-    print("    · 【提问时】您必须将本终端输出的所有信息复制到txt文件中, 并截图您的zotero插件设置, 一并发送到群里, 否则您将不会得到回复, 感谢配合!\n")
-
-    print("\n==== 🌍翻译期间请勿关闭此窗口🌍 =====\n")
-
-    # 3. 打印启动参数
-    print("🚀 启动参数:", args, "\n")
-    print("🏠 当前版本: ", __version__)
-    print("🏠 当前路径: ", root_path, "\n")
+    # 启动横幅只保留必要信息：版本、路径、端口。上游的提示、QQ 群和
+    # 参数转储对日常使用没有价值，反而淹没真正的错误信息。
+    print(f"Zotero PDF2zh Server {__version__}")
+    print(f"  路径 {root_path}")
+    print(f"  端口 {args.port}\n")
 
     # 4. 环境检查（端口、目录权限、Python版本、虚拟环境）
     print("🔍 开始环境检查...")
     all_checks_passed = True
 
     # 4.1 端口检查
-    print("\n--- 网络端口检查 ---")
+    pass  # 分节标题仅在有错误时才有意义
     port = args.port
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         print(f"🔍 检查端口 {port} 是否被占用...")
@@ -1314,7 +1478,7 @@ if __name__ == '__main__':
             print(f"✅ 端口 {port} 可用")
 
     # 4.2 目录权限检查
-    print("\n--- 目录权限检查 ---")
+    pass
     required_dirs = [
         ('translated', '翻译输出目录'),
         ('config', '配置文件目录')
@@ -1347,7 +1511,7 @@ if __name__ == '__main__':
                 print(f"✅ {description} ({dir_name}) 权限正常")
 
     # 4.3 Python版本检查
-    print("\n--- Python环境检查 ---")
+    pass
     print(f"🐍 Python版本: {sys.version}")
     major, minor = sys.version_info[:2]
     if major < 3 or (major == 3 and minor < 8):
@@ -1361,7 +1525,7 @@ if __name__ == '__main__':
 
     # 4.4 虚拟环境检查
     if args.enable_venv:
-        print("\n--- 虚拟环境检查 ---")
+        pass
         print(f"🔧 环境管理模式: {args.env_tool}")
         if args.env_tool == 'auto':
             print("💡 auto: 优先沿用已有 uv/conda；没有已有环境时优先创建 uv。")
@@ -1391,23 +1555,21 @@ if __name__ == '__main__':
         if not found:
             print("💡 尚未创建翻译环境；Server 本身可以先正常启动。")
 
-    # 检查总结
-    print("\n" + "="*60)
+    # 检查总结：只在失败时多说，通过时保持一行
     if all_checks_passed:
-        print("✅ 所有检查通过！Server准备启动...")
+        print("环境检查通过，正在启动...\n")
     else:
-        print("❌ 部分检查未通过，可能影响Server正常运行")
-        print("\n⚠️  您可以选择:")
-        print("   1. 根据上述提示修复问题后重新启动")
-        print("   2. 忽略警告继续运行（可能遇到错误）")
+        print("=" * 60)
+        print("部分检查未通过，可能影响运行")
+        print("  1. 修复上面的问题后重启")
+        print("  2. 忽略警告继续（可能出错）")
+        print("=" * 60)
 
         user_input = input("\n是否继续启动？(y/n): ").strip().lower()
         if user_input != 'y':
-            print("👋 已取消启动，请修复问题后重试")
+            print("已取消启动")
             sys.exit(0)
-
-    print("="*60 + "\n")
-    print("💡 请保持此窗口开启，翻译期间请勿关闭\n")
+        print()
 
     # 5. 拉取仓库通知（失败则跳过，不影响启动）
     try:

@@ -80,6 +80,10 @@ function Start-Server {
         # 2. 回退检测 Conda 环境
         Log-Message "未找到 uv 环境，正在尝试搜索 Conda 环境..."
         $condaPaths = @(
+            # 本机把 conda 迁移到了 E 盘；把用户目录下 miniconda3 的默认位置
+            # 保留在前，这样其他机器上依然能按默认布局找到环境。
+            "E:\conda-migrated\$VenvName\python.exe",
+            "E:\miniconda\envs\$VenvName\python.exe",
             "$env:USERPROFILE\miniconda3\envs\$VenvName\python.exe",
             "$env:USERPROFILE\anaconda3\envs\$VenvName\python.exe",
             "C:\\ProgramData\\miniconda3\\envs\\$VenvName\\python.exe",
