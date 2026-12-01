@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import read_jsonl, text_id, write_jsonl_atomic  # noqa: E402
+from common import looks_like_prose, read_jsonl, text_id, write_jsonl_atomic  # noqa: E402
 
 LATIN = re.compile(r"[A-Za-z]")
 REF_HINT = re.compile(r"vol\.\s*\d+|Proceedings of|pp\.\s*\d+|Springer|IEEE Access")
@@ -61,6 +61,13 @@ def classify(text: str) -> str:
     return "body"
 
 
+def show_skipped(records: list[dict]) -> None:
+    print(f"[prepare] skipped preview ({len(records)} total):")
+    for rec in records[:40]:
+        preview = rec["text"][:70].replace("\n", " ")
+        print(f"  {rec['id']} [{rec['reason']}] {preview!r}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--work", required=True)
@@ -75,6 +82,12 @@ def main() -> int:
     args = ap.parse_args()
 
     work = Path(args.work).resolve()
+    skipped_path = work / "skipped.jsonl"
+    if (args.show_skipped and not args.restore and not args.skip_ids
+            and args.min_chars == 1 and skipped_path.is_file()):
+        show_skipped(read_jsonl(skipped_path))
+        return 0
+
     seg_file = work / "segments.jsonl"
     if not seg_file.exists():
         print(f"[prepare] no segments.jsonl in {work}")
@@ -83,7 +96,7 @@ def main() -> int:
     segs = [r["text"] for r in read_jsonl(seg_file) if str(r.get("text", "")).strip()]
 
     # A previous skip list can be used to restore specific segments.
-    previous = {r["id"]: r for r in read_jsonl(work / "skipped.jsonl")}
+    previous = {r["id"]: r for r in read_jsonl(skipped_path)}
     restore_ids = {s.strip() for s in (args.restore or "").split(",") if s.strip()}
     manual_skip_ids = {s.strip() for s in (args.skip_ids or "").split(",") if s.strip()}
     known_ids = {text_id(text) for text in segs}
@@ -91,9 +104,14 @@ def main() -> int:
     if invalid_ids or restore_ids & manual_skip_ids:
         print(f"[prepare] invalid or conflicting ids: {sorted(invalid_ids | (restore_ids & manual_skip_ids))}")
         return 2
+    restore_ids.update(
+        r["id"] for r in read_jsonl(work / "todo.json")
+        if r.get("restored") and r["id"] not in manual_skip_ids
+    )
 
     todo, skipped, counts = [], [], {}
     kept_chars = dropped_chars = 0
+    rescued: list[str] = []
 
     for idx, text in enumerate(segs):
         sid = text_id(text)
@@ -104,8 +122,18 @@ def main() -> int:
         if manually_skipped:
             kind = "figure"
 
+        # Guard: a long block of ordinary sentences is never a reference. Dropping
+        # one silently removes a whole section from the translated PDF, so the skip
+        # decisions are overridden here rather than trusted.
+        if kind != "body" and not manually_skipped and looks_like_prose(text):
+            rescued.append(sid)
+            kind = "body"
+
         if (kind == "body" and len(text) >= args.min_chars) or restore:
-            todo.append({"id": sid, "idx": idx, "len": len(text), "text": text})
+            item = {"id": sid, "idx": idx, "len": len(text), "text": text}
+            if restore:
+                item["restored"] = True
+            todo.append(item)
             kept_chars += len(text)
             if restore and kind != "body":
                 counts["restored"] = counts.get("restored", 0) + 1
@@ -117,7 +145,7 @@ def main() -> int:
             counts[kind] = counts.get(kind, 0) + 1
 
     write_jsonl_atomic(work / "todo.json", todo)
-    write_jsonl_atomic(work / "skipped.jsonl", skipped)
+    write_jsonl_atomic(skipped_path, skipped)
 
     total = kept_chars + dropped_chars
     print(f"[prepare] segments={len(segs)}")
@@ -130,11 +158,12 @@ def main() -> int:
     print(f"[prepare] skipped list -> {work / 'skipped.jsonl'} "
           f"(restore any with --restore <id>)")
 
+    if rescued:
+        print(f"[prepare] rescued {len(rescued)} segment(s) that looked like prose "
+              f"but were classified as skippable: {rescued[:8]}")
+
     if args.show_skipped:
-        print("[prepare] skipped preview:")
-        for rec in skipped[:40]:
-            preview = rec["text"][:70].replace("\n", " ")
-            print(f"  {rec['id']} [{rec['reason']}] {preview!r}")
+        show_skipped(skipped)
 
     return 0
 

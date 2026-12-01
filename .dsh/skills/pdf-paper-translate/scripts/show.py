@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from build import load_src  # noqa: E402
 from common import read_jsonl, text_id  # noqa: E402
 
 
@@ -24,6 +25,8 @@ def main() -> int:
     ap.add_argument("--count", type=int, default=30)
     ap.add_argument("--ids", default=None,
                     help="comma separated content ids instead of a range")
+    ap.add_argument("--pending", action="store_true",
+                    help="show only unique segments without a saved translation")
     args = ap.parse_args()
 
     work = Path(args.work).resolve()
@@ -33,6 +36,17 @@ def main() -> int:
         return 2
 
     by_id = {(r.get("id") or text_id(r["text"])): r for r in todo}
+    if args.pending:
+        try:
+            saved, _ = load_src(work / "src.jsonl")
+        except ValueError as exc:
+            print(f"[show] {exc}")
+            return 1
+        by_id = {sid: item for sid, item in by_id.items() if not saved.get(sid, "").strip()}
+        todo = list(by_id.values())
+        if not todo:
+            print("[show] no pending segments")
+            return 0
 
     if args.ids:
         picked = [by_id[i] for i in (x.strip() for x in args.ids.split(",")) if i in by_id]

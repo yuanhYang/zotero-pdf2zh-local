@@ -54,7 +54,7 @@ def pdf2zh_exe(python: Path) -> Path:
 
 
 def build_command(pdf: Path, python: Path, script: Path, out: Path,
-                  pages: str | None, dual: bool) -> list[str]:
+                  pages: str | None, dual: bool, mono: bool = True) -> list[str]:
     """Build argv. Paths are passed as list items, so spaces need no quoting."""
     cmd = [
         str(pdf2zh_exe(python)),
@@ -72,13 +72,15 @@ def build_command(pdf: Path, python: Path, script: Path, out: Path,
     ]
     if not dual:
         cmd.append("--no-dual")
+    if not mono:
+        cmd.append("--no-mono")
     if pages:
         cmd += ["--pages", pages]
     return cmd
 
 
 def run_pipeline(pdf: Path, python: Path, script: Path, out: Path, pages: str | None,
-                 work: Path, dual: bool, run_path: Path) -> int:
+                 work: Path, dual: bool, run_path: Path, mono: bool = True) -> int:
     out.mkdir(parents=True, exist_ok=True)
     run_path.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
@@ -86,8 +88,20 @@ def run_pipeline(pdf: Path, python: Path, script: Path, out: Path, pages: str | 
     env["MT_RUN"] = str(run_path)
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
+    # httpx parses no_proxy entries literally and chokes on a bracketed IPv6
+    # literal: "no_proxy=...,[::1]" raises InvalidURL: Invalid port ':1]'.
+    # BabelDoc downloads assets through httpx, so a malformed entry here makes the
+    # whole pipeline die during warmup. Strip the brackets; the meaning is unchanged.
+    for key in ("no_proxy", "NO_PROXY"):
+        raw = env.get(key)
+        if raw:
+            cleaned = ",".join(
+                part.replace("[", "").replace("]", "").strip()
+                for part in raw.split(",") if part.strip()
+            )
+            env[key] = cleaned
 
-    cmd = build_command(pdf, python, script, out, pages, dual)
+    cmd = build_command(pdf, python, script, out, pages, dual, mono)
     log(f"[run] {' '.join(cmd[:4])} ...")
 
     # Stream output so a long job shows progress instead of going silent.
@@ -147,7 +161,8 @@ def count_missing(work: Path, run_path: Path) -> tuple[int, int]:
     return len(misses - skipped_texts), len(misses & skipped_texts)
 
 
-def verify(out: Path, since: float | None = None) -> tuple[bool, str]:
+def verify(out: Path, since: float | None = None,
+           required_kinds: set[str] | None = None) -> tuple[bool, str]:
     """Check the produced PDFs are present, fresh, and contain Chinese.
 
     `since` is the pipeline start time: a PDF older than that is a leftover from a
@@ -173,9 +188,11 @@ def verify(out: Path, since: float | None = None) -> tuple[bool, str]:
     cjk = re.compile(r"[\u4e00-\u9fff]")
     report: list[str] = []
     ok = True
+    found_kinds = set()
     for f in pdfs:
         name = os.path.basename(f)
-        kind = "dual" if "dual" in name else "mono"
+        kind = "dual" if name.endswith(".dual.pdf") else "mono"
+        found_kinds.add(kind)
         doc = fitz.open(f)
         counts, total, cj = [], 0, 0
         for page in doc:
@@ -190,6 +207,10 @@ def verify(out: Path, since: float | None = None) -> tuple[bool, str]:
         if cj == 0 or (kind == "mono" and ratio < 0.05):
             ok = False
         report.append(f"{kind}: pages={len(counts)} cjk={cj} ratio={ratio:.1%} per-page={counts}")
+    missing_kinds = (required_kinds or set()) - found_kinds
+    if missing_kinds:
+        ok = False
+        report.append(f"missing requested output: {', '.join(sorted(missing_kinds))}")
     return ok, "\n".join("[verify] " + r for r in report)
 
 
@@ -201,7 +222,9 @@ def main() -> int:
     ap.add_argument("--out", default=None, help="output directory for PDFs")
     ap.add_argument("--pages", default=None)
     ap.add_argument("--capture", action="store_true")
-    ap.add_argument("--mono-only", action="store_true")
+    output = ap.add_mutually_exclusive_group()
+    output.add_argument("--mono-only", action="store_true")
+    output.add_argument("--dual-only", action="store_true")
     ap.add_argument("--verify", action="store_true")
     args = ap.parse_args()
 
@@ -232,14 +255,12 @@ def main() -> int:
         return 2
 
     if args.capture:
-        seg = work / "segments.jsonl"
-        seg.unlink(missing_ok=True)
         run_path = new_run(work, "capture")
         rec = run_path / "recorder.py"
         rec.write_text(
             "import json, os, sys\n"
             "from pathlib import Path\n"
-            "w = Path(os.environ['MT_WORK'])\n"
+            "w = Path(os.environ['MT_RUN'])\n"
             "# Read raw bytes: some segments are not valid UTF-8 (UTF-16LE labels).\n"
             "raw = sys.stdin.buffer.read()\n"
             "text = raw.decode('utf-8', 'surrogateescape')\n"
@@ -255,8 +276,11 @@ def main() -> int:
         if rc != 0:
             log("[capture] FAILED")
             return 1
-        n = len(read_jsonl(work / "segments.jsonl"))
+        captured = run_path / "segments.jsonl"
+        n = len(read_jsonl(captured))
         log(f"[capture] segments={n}")
+        if n:
+            captured.replace(work / "segments.jsonl")
         return 0 if n > 0 else 1
 
     # ---- generation
@@ -273,7 +297,7 @@ def main() -> int:
 
     started = time.time()
     rc = run_pipeline(pdf, python, LOOKUP, out, args.pages, work,
-                      not args.mono_only, run_path)
+                      not args.mono_only, run_path, mono=not args.dual_only)
 
     if rc != 0:
         log("[run] RESULT: FAILED (pipeline error)")
@@ -283,7 +307,8 @@ def main() -> int:
     log(f"[run] missing={real_missing} untranslated segment(s); "
         f"{skipped} untranslatable skipped as expected")
 
-    verified, report = verify(out, since=started)
+    required_kinds = {"mono"} if args.mono_only else {"dual"} if args.dual_only else {"mono", "dual"}
+    verified, report = verify(out, since=started, required_kinds=required_kinds)
     log(report)
     if real_missing:
         log(f"[run] RESULT: INCOMPLETE — {real_missing} segment(s) had no "

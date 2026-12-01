@@ -29,7 +29,7 @@ from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import read_jsonl, text_id, write_jsonl_atomic  # noqa: E402
+from common import looks_like_prose, read_jsonl, text_id, write_jsonl_atomic  # noqa: E402
 
 PLACEHOLDER = re.compile(r"\{v\d+\}")
 CITATION = re.compile(r"\[\s*\d+\s*(?:[,;–—-]\s*\d+\s*)*\]")
@@ -63,9 +63,14 @@ def quality_issues(source: str, dst: str) -> list[str]:
 
     source_residue = PLACEHOLDER.sub("", source).strip()
     verbatim = bool(KEEP_AS_IS.match(source_residue)) or not re.search(r"[A-Za-z]{2,}", source_residue)
+
+    # Captions and labels legitimately keep proper nouns, model names and dataset
+    # names in English ("(d) OpenVLA LIBERO, colored by task ID"), so the CJK ratio
+    # is only meaningful for real prose. Requiring 60+ characters and several words
+    # keeps figure captions and axis labels out of this check.
     prose = (not verbatim
-             and len(source_residue) >= 30
-             and len(re.findall(r"[A-Za-z]{2,}", source_residue)) >= 4)
+             and len(source_residue) >= 60
+             and len(re.findall(r"[A-Za-z]{2,}", source_residue)) >= 8)
 
     if prose:
         cjk = len(CJK.findall(residue))
@@ -188,12 +193,28 @@ def main() -> int:
         for w in load_warnings[:10]:
             print(f"  {w}")
 
+    # Final guard: nothing that reads as running prose may sit in the skip list.
+    # A dropped section is invisible in every other check, so it is verified here.
+    skipped_path = work / "skipped.jsonl"
+    dropped_prose: list[tuple[str, str]] = []
+    if skipped_path.exists():
+        for rec in read_jsonl(skipped_path):
+            text = rec.get("text", "")
+            if looks_like_prose(text):
+                dropped_prose.append((rec.get("id", "?"), text[:70]))
+
     if problems:
         print(f"[build] PROBLEMS ({len(problems)}):")
         for sid, msg in problems[:20]:
             print(f"  [{sid}] {msg}")
         if len(problems) > 20:
             print(f"  ... and {len(problems) - 20} more")
+
+    if dropped_prose:
+        print(f"[build] UNSKIPPED PROBLEM ({len(dropped_prose)}): prose found in the "
+              "skip list — restore these before shipping or a section stays English")
+        for sid, preview in dropped_prose[:10]:
+            print(f"  [{sid}] {preview!r}")
 
     if missing:
         print(f"[build] MISSING {len(missing)} segment(s): {missing[:20]}"
@@ -215,7 +236,9 @@ def main() -> int:
     # Only now touch the output file, and atomically, so a failed build cannot be
     # mistaken for a usable table.
     out_path = work / "translations.jsonl"
-    if problems or (missing and not args.allow_missing) or (quality and not args.allow_warnings):
+    if (problems or dropped_prose
+            or (missing and not args.allow_missing)
+            or (quality and not args.allow_warnings)):
         print(f"[build] NOT WRITTEN — fix the issues above, then re-run")
         print(f"[build] (previous {out_path.name} left untouched)")
         return 1

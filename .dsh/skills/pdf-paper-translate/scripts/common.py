@@ -14,9 +14,67 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import tempfile
+import re
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+
+_PLACEHOLDER = re.compile(r"\{v\d+\}")
+# Common English function words. Real prose contains these in quantity; a
+# bibliography entry contains almost none, which is what separates the two.
+_PROSE_WORDS = re.compile(
+    r"\b(?:we|our|us|the|this|that|these|those|is|are|was|were|be|been|being"
+    r"|can|could|may|might|should|would|shall|will"
+    r"|and|or|but|if|then|than|because|while|where|which|who|whose|when"
+    r"|from|into|over|under|between|across|for|with|without|within|by|as|at"
+    r"|each|all|some|both|more|most|such|only|also|however|therefore|thus"
+    r"|not|no|has|have|had|does|do|did|its|their|it|they|them)\b",
+    re.IGNORECASE,
+)
+_CITATION_YEAR = re.compile(r"\b(?:19|20)\d{2}\b")
+# "Chalapathy, R.;" / "Su et al." / "J. Smith" patterns that mark a bibliography.
+_AUTHORISM = re.compile(
+    r"\bet al\.|\b[A-Z][a-z'-]+,\s*(?:[A-Z]\.\s*)+(?:;|\b)"
+    r"|\b[A-Z]\.\s*(?:[A-Z]\.\s*)*[A-Z][a-z]+\b")
+
+
+def looks_like_prose(text: str) -> bool:
+    """True when a segment reads as running prose rather than a bibliography entry.
+
+    Used to guard the skip list: a long block of ordinary sentences must never be
+    dropped as "references", because that silently removes whole sections from the
+    translated PDF.
+    """
+    residue = _PLACEHOLDER.sub("", text).strip()
+    if len(residue) < 150:
+        return False
+
+    tokens = residue.split()
+    words = max(len(tokens), 1)
+    prose_hits = len(_PROSE_WORDS.findall(residue))
+    years = len(_CITATION_YEAR.findall(residue))
+    authors = len(_AUTHORISM.findall(residue))
+    # Name lists, affiliations and titles are Capitalised-Heavy; sentences are not.
+    capitals = len(re.findall(r"\b[A-Z][a-z]+", residue))
+    if capitals / words > 0.40:
+        return False
+
+    # A bibliography entry is dense in years and venue markers. Long descriptive
+    # paper titles inside it can read like prose, so the density of citation
+    # evidence outranks the prose signal.
+    venues = len(re.findall(
+        r"\b(?:In\s+Proceedings|Proceedings of|IEEE|ACM|arXiv|vol\.|no\.|pp\.|"
+        r"Conference|Journal|Transactions|Symposium|Workshop)\b", residue))
+    if years >= 5 and (venues >= 3 or authors >= 3):
+        return False
+
+    # Dense author/venue markers with many years -> bibliography.
+    if authors >= 3 and years >= 2:
+        return False
+    # Long text that is mostly ordinary sentences -> prose.
+    if prose_hits >= 8 and prose_hits / words > 0.10:
+        return True
+    return prose_hits > authors * 4 and prose_hits >= 10
 
 
 def text_id(text: str) -> str:
@@ -32,9 +90,18 @@ def run_dir(work: Path) -> Path:
 
 
 def new_run(work: Path, purpose: str) -> Path:
-    """Create a fresh run directory for one pipeline execution."""
+    """Create a fresh run directory for one pipeline execution.
+
+    Deliberately not tempfile.mkdtemp: on Windows it creates the directory with
+    mode 0o700, which writes an owner-only ACL that denies every other identity.
+    Under a sandbox that runs the pipeline as a different user (DSH, Codex), the
+    run directory then exists but cannot be written to, and the first artefact
+    write fails with PermissionError. A plain mkdir inherits the parent ACL.
+    """
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
-    return Path(tempfile.mkdtemp(prefix=f"{purpose}-{stamp}-", dir=run_dir(work)))
+    path = run_dir(work) / f"{purpose}-{stamp}-{uuid.uuid4().hex[:8]}"
+    path.mkdir(parents=True, exist_ok=False)
+    return path
 
 
 def latest_run(work: Path, purpose: str) -> Path | None:

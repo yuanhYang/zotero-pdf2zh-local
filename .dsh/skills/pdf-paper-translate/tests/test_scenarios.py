@@ -164,6 +164,9 @@ def test_restore_skipped(work: Path) -> None:
         todo = [json.loads(l) for l in
                 (work / "todo.json").read_text(encoding="utf-8").splitlines() if l.strip()]
         check("restored into work list", any(t["id"] == sid for t in todo), f"rc={r2.returncode}")
+        run("prepare.py", "--work", str(work))
+        check("restore survives re-preparation",
+              any(t["id"] == sid for t in read_jsonl(work / "todo.json")))
 
 
 def test_paths_with_spaces() -> None:
@@ -367,6 +370,12 @@ def test_figure_reference_and_citations(work: Path) -> None:
     proc = subprocess.run([sys.executable, str(SCRIPTS / "lookup.py")],
                           input=caption.encode("utf-8"), capture_output=True, env=env)
     check("caption uses translation", proc.returncode == 0 and "图 1" in proc.stdout.decode("utf-8"))
+    table = work / "translations.jsonl"
+    write_jsonl(table, [row for row in read_jsonl(table) if row["text"] != paragraph])
+    subprocess.run([sys.executable, str(SCRIPTS / "lookup.py")],
+                   input=paragraph.encode("utf-8"), capture_output=True, env=env, check=True)
+    check("planned segment missing from table is recorded",
+          read_jsonl(work / "run" / "missing.jsonl") == [{"text": paragraph}])
 
 
 def main() -> int:

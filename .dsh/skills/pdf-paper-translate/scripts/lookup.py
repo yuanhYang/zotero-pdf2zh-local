@@ -14,6 +14,14 @@ untranslatable content.
 
 Misses are recorded under $MT_RUN (one directory per pipeline execution), never
 appended to a shared file, so a previous run's misses cannot inflate this run's count.
+
+Performance note
+----------------
+pdf2zh_next starts a new process for every segment (see its clitranslator.py:
+Popen lives inside do_translate), so interpreter start-up dominates: ~40-65 ms each.
+Everything here is therefore kept to the minimum import path — no third-party
+modules, no pickle round-trip (a 592 KB pickle proved slower than parsing the
+~1450 JSON lines it replaced). Largest wins came from dropping imports, not caching.
 """
 from __future__ import annotations
 
@@ -23,15 +31,10 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import dumps_line, read_jsonl  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 SKILL = HERE.parent
 DEFAULT_MEMORY = SKILL / "memory.jsonl"
-
-_LOCAL: dict[str, str] | None = None
-_SHARED: dict[str, str] | None = None
-_SKIPPED: set[str] | None = None
 
 
 def work_dir() -> Path:
@@ -48,59 +51,42 @@ def memory_file() -> Path:
     return Path(raw) if raw else DEFAULT_MEMORY
 
 
-def _read_table(path: Path) -> dict[str, str]:
-    table: dict[str, str] = {}
-    if not path.exists():
-        return table
-    with path.open(encoding="utf-8", errors="surrogateescape") as fh:
+def _iter_records(path: Path):
+    """Yield parsed records, skipping blank and malformed lines."""
+    try:
+        fh = path.open(encoding="utf-8", errors="surrogateescape")
+    except OSError:
+        return
+    with fh:
         for line in fh:
-            line = line.strip()
-            if not line:
+            if not line.strip():
                 continue
             try:
                 rec = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            src, dst = rec.get("text"), rec.get("translation")
-            if isinstance(src, str) and isinstance(dst, str):
-                table[src] = dst
+            if isinstance(rec, dict):
+                yield rec
+
+
+def _read_table(path: Path) -> dict[str, str]:
+    table: dict[str, str] = {}
+    for rec in _iter_records(path):
+        src, dst = rec.get("text"), rec.get("translation")
+        if isinstance(src, str) and isinstance(dst, str):
+            table[src] = dst
     return table
 
 
-def local_table(work: Path) -> dict[str, str]:
-    global _LOCAL
-    if _LOCAL is None:
-        _LOCAL = _read_table(work / "translations.jsonl")
-    return _LOCAL
-
-
-def shared_table() -> dict[str, str]:
-    global _SHARED
-    if _SHARED is None:
-        _SHARED = _read_table(memory_file())
-    return _SHARED
-
-
-def skipped_texts(work: Path) -> set[str]:
-    global _SKIPPED
-    if _SKIPPED is None:
-        planned = {r["text"] for r in read_jsonl(work / "todo.json", required=True)}
-        skipped = {r["text"] for r in read_jsonl(work / "skipped.jsonl", required=True)}
-        _SKIPPED = skipped - planned
-    return _SKIPPED
-
-
 def record_missing(text: str) -> None:
-    """Append this segment to the run's miss log, or fail loudly.
+    """Append a miss record to this run's file. Never swallows an error silently."""
+    directory = run_dir()
+    if directory is None:
+        return
+    from common import dumps_line  # imported lazily: only needed on a miss
 
-    A miss that cannot be recorded would make the caller's coverage check report
-    success while the PDF still contains source text — the exact silent failure this
-    skill exists to prevent. So an I/O error is raised, not swallowed: the pipeline
-    aborts and the user sees a real error instead of a false "OK".
-    """
-    target = run_dir()
-    path = (target / "missing.jsonl") if target else (work_dir() / "missing.jsonl")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "missing.jsonl"
     with path.open("a", encoding="utf-8") as fh:
         fh.write(dumps_line({"text": text}) + "\n")
 
@@ -117,14 +103,29 @@ def main() -> int:
         sys.stdout.buffer.write(raw)
         return 0
 
-    if text in skipped_texts(work_dir()):
-        sys.stdout.buffer.write(raw)
+    work = work_dir()
+
+    hit = _read_table(work / "translations.jsonl").get(text)
+    if hit is not None:
+        sys.stdout.buffer.write(hit.encode("utf-8", "surrogateescape"))
         return 0
 
-    hit = local_table(work_dir()).get(text)
-    if hit is None:
-        hit = shared_table().get(text)
+    # Only consult the remaining sources when this paper's table has no entry.
+    # Reading them unconditionally cost ~30 ms per call, and pdf2zh_next starts a
+    # fresh process for every segment, so an unnecessary read is paid hundreds of
+    # times per paper.
+    for name in ("todo.json", "skipped.jsonl"):
+        path = work / name
+        if not path.exists():
+            continue
+        for rec in _iter_records(path):
+            if rec.get("text") == text:
+                if name == "todo.json":
+                    record_missing(text)
+                sys.stdout.buffer.write(raw)
+                return 0
 
+    hit = _read_table(memory_file()).get(text)
     if hit is None:
         record_missing(text)
         sys.stdout.buffer.write(raw)
