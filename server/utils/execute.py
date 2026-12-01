@@ -170,6 +170,18 @@ def execute_with_progress(cmd, task_id, args, env_manager):
     """Execute translation command and update task progress in real time."""
     final_cmd = cmd
     final_env = os.environ.copy()
+    # httpx reads no_proxy from this mapping and parses entries literally, so a
+    # bracketed IPv6 literal ("[::1]") makes it raise
+    # InvalidURL("Invalid port: ':1]'"). BabelDoc warms its assets up through httpx
+    # before any translation happens, so a single malformed entry aborts the run.
+    # Strip the brackets here: the meaning of the entry is unchanged.
+    for _key in ("no_proxy", "NO_PROXY"):
+        _raw = final_env.get(_key)
+        if _raw:
+            final_env[_key] = ",".join(
+                part.replace("[", "").replace("]", "").strip()
+                for part in _raw.split(",") if part.strip()
+            )
     final_env["PYTHONUNBUFFERED"] = "1"
     final_env["FORCE_COLOR"] = "1"
     final_env["FORCE_TERMINAL"] = "1"

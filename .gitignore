@@ -67,3 +67,16 @@ LOG.md
 _debug_progress.log
 
 server/dev/
+
+# 本机一次性迁移与模型转换产物（不通用，且体积大）
+conda-migration-backup/
+converted-models/
+pptx_assets/
+.model-conversion-deps/
+conda-migration-check.py
+finish-conda-migration.py
+repair-conda-launchers.py
+convert_glb_stl.py
+
+# 个人证件/票据等扫描件，不得进入公开仓库
+学生证与学费收据_合并.pdf
